@@ -8,38 +8,9 @@ import { getRegexedString, regex_placement } from '../../regex/engine.js';
 import { createPreview } from './preview.js';
 import { processCustomPayload } from './custom-request.js';
 import { buildReport } from './report.js';
+import { captureLeaves } from './sources.js';
 
 const getContext = () => SillyTavern.getContext();
-const blockLabels = {
-    main: 'Пресет · основной промпт', jailbreak: 'Инструкции после истории',
-    charDescription: 'Карточка · описание', charPersonality: 'Карточка · характер',
-    scenario: 'Карточка · сценарий', personaDescription: 'Персона пользователя',
-    worldInfoBefore: 'Лорбук · до карточки', worldInfoAfter: 'Лорбук · после карточки',
-    dialogueExamples: 'Примеры диалогов', authorsNote: 'Author’s Note',
-    summary: 'Память · саммари', vectorsMemory: 'Память · векторный поиск',
-    vectorsDataBank: 'RAG · база данных', smartContext: 'Smart Context',
-    newMainChat: 'Шаблон · начало чата', newChat: 'Шаблон · начало примеров',
-    groupNudge: 'Групповой чат · инструкция', continueNudge: 'Продолжение · инструкция',
-    continuePrefill: 'Продолжение · начало ответа', bias: 'Префикс ответа',
-    emptyUserMessageReplacement: 'Сообщение при пустом вводе',
-};
-
-function captureLeaves(root, parent = '') {
-    const leaves = [];
-    for (const item of root?.collection ?? []) {
-        if (item.collection) {
-            leaves.push(...captureLeaves(item, item.identifier));
-            continue;
-        }
-        const promptName = getContext().chatCompletionSettings?.prompts?.find(prompt => prompt.identifier === item.identifier)?.name;
-        const roleName = { user: 'Ваши сообщения', assistant: 'История ответов', system: 'Системные инструкции и вставки', tool: 'Результаты инструментов' }[item.role];
-        const label = blockLabels[item.identifier] || blockLabels[parent] || promptName || roleName || 'Прочий текст';
-        const text = typeof item.content === 'string' ? item.content
-            : item.content?.filter(part => typeof part.text === 'string').map(part => part.text).join('\n');
-        leaves.push({ text, label, content: structuredClone(item.content), tokens: item.getTokens() });
-    }
-    return leaves;
-}
 
 async function makeDraft(text, files, notes) {
     const context = getContext();
@@ -84,7 +55,8 @@ async function makeDraft(text, files, notes) {
 
 const preview = createPreview({
     getContext, isGenerating: tavern.isGenerating, getPromptManager: () => openai.promptManager,
-    network: window, origin: location.origin, makeDraft, readFile: getFileAttachment, captureLeaves,
+    network: window, origin: location.origin, makeDraft, readFile: getFileAttachment,
+    captureLeaves: root => captureLeaves(root, getContext().chatCompletionSettings?.prompts ?? []),
     lockChatControls() {
         const elements = [...document.querySelectorAll('#chat, #send_form')];
         const states = elements.map(node => node.inert);
@@ -230,6 +202,7 @@ function init() {
             ];
             noteItems.replaceChildren(...[...new Set(descriptions)].map(text => element('li', text)));
         } catch (error) {
+            console.error('[Where Are My Tokens?] Preview failed', error);
             summary.textContent = 'Where Are My Tokens? · подсчёт недоступен';
             status.textContent = error.message || String(error);
             noteItems.replaceChildren();
