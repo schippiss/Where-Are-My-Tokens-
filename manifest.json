@@ -1,0 +1,9 @@
+{
+  "display_name": "Where Are My Tokens?",
+  "loading_order": 100,
+  "requires": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Schippis",
+  "version": "0.3.0"
+}
