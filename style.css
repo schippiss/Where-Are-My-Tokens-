@@ -24,6 +24,14 @@
 #where-are-my-tokens details {
     margin-block: 8px;
 }
+#where-are-my-tokens .wamt-category > summary {
+    font-weight: 600;
+}
+#where-are-my-tokens .wamt-block {
+    margin-inline-start: 14px;
+    padding-inline-start: 8px;
+    border-inline-start: 1px solid var(--SmartThemeBorderColor, #555);
+}
 #where-are-my-tokens summary {
     cursor: pointer;
     overflow-wrap: anywhere;

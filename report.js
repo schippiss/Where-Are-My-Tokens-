@@ -1,3 +1,5 @@
+import { sourceCategory } from './sources.js';
+
 const roleLabels = new Map([
     ['user', 'Сообщения пользователя'],
     ['assistant', 'История ответов'],
@@ -53,9 +55,11 @@ export function prepareSources(sources) {
     for (const source of sources) {
         if (!source.text) continue;
         const existing = unique.get(source.text);
-        if (!existing || source.priority > existing.priority) unique.set(source.text, { ...source });
+        const category = source.category ?? sourceCategory(source.label);
+        if (!existing || source.priority > existing.priority) unique.set(source.text, { ...source, category });
         else if (source.priority === existing.priority && existing.label !== source.label) {
             existing.label = [...new Set([existing.label, source.label])].join(' / ');
+            if (existing.category !== category) existing.category = 'Прочее';
         }
     }
     return [...unique.values()].sort((a, b) => b.priority - a.priority || b.text.length - a.text.length);
@@ -81,7 +85,7 @@ export function splitText(part, sources) {
                     && !segment.text.slice(end, lineEnd === -1 ? segment.text.length : lineEnd).trim();
                 if (source.text.length >= 24 || fullLine) {
                     if (start > cursor) next.push({ ...segment, text: segment.text.slice(cursor, start) });
-                    next.push({ ...segment, text: source.text, label: source.label, matched: true });
+                    next.push({ ...segment, text: source.text, label: source.label, category: source.category, matched: true });
                     cursor = end;
                 }
                 start = segment.text.indexOf(source.text, end);
@@ -108,10 +112,15 @@ export async function buildReport(preview, countText, countMessages) {
     };
     for (const part of parts) {
         const leaf = preview.leaves.find(item => item.text === part.text);
-        if (part.attributable && leaf) part.label = leaf.label;
+        if (part.attributable && leaf) {
+            part.label = leaf.label;
+            part.category = leaf.category;
+        }
         for (const segment of splitText(part, sources)) {
-            if (!groups.has(segment.label)) groups.set(segment.label, { label: segment.label, tokens: 0, segments: [] });
-            const group = groups.get(segment.label);
+            const category = segment.category ?? sourceCategory(segment.label);
+            const key = JSON.stringify([category, segment.label]);
+            if (!groups.has(key)) groups.set(key, { label: segment.label, category, tokens: 0, segments: [] });
+            const group = groups.get(key);
             segment.tokens = await count(segment.text);
             group.tokens += segment.tokens;
             group.segments.push(segment);
@@ -159,6 +168,28 @@ export async function buildReport(preview, countText, countMessages) {
         total, groups: [...groups.values()].sort((a, b) => b.tokens - a.tokens),
         media, uncountedMedia, notes: preview.notes, model: preview.model,
         pending: preview.pending ?? [],
+        history: preview.history,
         messages: preview.payload.messages?.length,
     };
+}
+
+export function groupReport(report) {
+    const sections = new Map();
+    const sectionFor = category => {
+        if (!sections.has(category)) sections.set(category, { label: category, tokens: 0, groups: [], pending: [] });
+        return sections.get(category);
+    };
+    for (const group of report.groups) {
+        const section = sectionFor(group.category ?? sourceCategory(group.label));
+        section.tokens += group.tokens;
+        section.groups.push(group);
+    }
+    for (const item of report.pending ?? []) {
+        sectionFor('Расширения').pending.push(item + ' · результат появится при отправке, объём пока неизвестен');
+    }
+    for (const item of report.uncountedMedia ?? []) {
+        sectionFor('Вложения').pending.push(item.location + ' · ' + item.type + ' · объём не рассчитан');
+    }
+    if (report.history) sectionFor('История чата').history = report.history;
+    return [...sections.values()].sort((a, b) => b.tokens - a.tokens);
 }

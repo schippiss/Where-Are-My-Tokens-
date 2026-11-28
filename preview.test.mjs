@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPreview } from '../preview.js';
-import { buildReport, collectParts, prepareSources, splitText } from '../report.js';
+import { buildReport, collectParts, prepareSources, splitText, groupReport } from '../report.js';
 import { processCustomPayload } from '../custom-request.js';
 import { captureLeaves } from '../sources.js';
+import { historyStats } from '../history.js';
 
 function fixture() {
     const calls = { actions: 0, requests: 0, toolChecks: 0 };
@@ -35,7 +36,8 @@ function fixture() {
             this.chatMetadata.variables.count++;
             this.extensionSettings.variables.global.count++;
             this.extensionPrompts.idle.value = 'Changed on working copy';
-            const messages = this.chat.map(message => ({ role: message.is_user ? 'user' : 'assistant', content: message.mes }));
+            const messages = this.chat.filter(message => !message.is_system)
+                .map(message => ({ role: message.is_user ? 'user' : 'assistant', content: message.mes }));
             if (this.chat.at(-1).mes.includes('dragon')) {
                 messages.push({ role: 'system', content: 'Activated dragon lore' });
                 await this.eventSource.emit('WORLDINFO_SCAN_DONE', {
@@ -223,7 +225,8 @@ test('hidden message attachments are never hydrated', async () => {
     const { context, host } = fixture();
     context.chat.unshift({ name: 'Hidden', mes: 'Hidden message', is_system: true, extra: { files: [{ url: '/hidden-file' }] } });
     host.readFile = async () => assert.fail('Hidden attachment was read');
-    await createPreview(host)({ draft: 'Hello' });
+    const result = await createPreview(host)({ draft: 'Hello' });
+    assert.ok(!JSON.stringify(result.payload).includes('Hidden message'));
 });
 
 test('empty-input replacement applies only to normal Chat Completion with no attachments', async () => {
@@ -301,4 +304,95 @@ test('full preview and report tolerate sparse Prompt Manager collections', async
     assert.ok(report.groups.some(group => group.label === 'Набранное сообщение'));
     assert.equal(context.chat.length, 1);
     assert.equal(manager.messages.collection, collection);
+});
+
+test('report groups active sources into categories with additive totals', () => {
+    const groups = [
+        { label: 'Пресет · Main', tokens: 10, segments: [] },
+        { label: 'Custom named toggle', category: 'Пресет', tokens: 20, segments: [] },
+        { label: 'Лорбук · Dragon', tokens: 30, segments: [] },
+        { label: 'Инжект · addon', tokens: 40, segments: [] },
+        { label: 'История · Bot', tokens: 50, segments: [] },
+        { label: 'Ваши сообщения · Player', tokens: 60, segments: [] },
+        { label: 'Упаковка сообщений и границы токенизации', tokens: -2, segments: [] },
+    ];
+    const sections = groupReport({ groups, pending: ['RAG'], uncountedMedia: [{ location: 'Message 1', type: 'image' }] });
+    assert.equal(sections.find(section => section.label === 'Пресет').tokens, 30);
+    assert.equal(sections.find(section => section.label === 'Пресет').groups.length, 2);
+    assert.equal(sections.find(section => section.label === 'История чата').tokens, 110);
+    assert.equal(sections.find(section => section.label === 'Расширения').pending.length, 1);
+    assert.equal(sections.find(section => section.label === 'Вложения').groups.length, 0);
+    assert.equal(sections.reduce((sum, section) => sum + section.tokens, 0), 208);
+    assert.ok(!sections.some(section => section.label === 'Карточка персонажа'));
+});
+
+test('preset origin survives macro-expanded text with an arbitrary block name', async () => {
+    const preview = {
+        payload: { messages: [{ role: 'system', content: 'Expanded custom prompt' }] },
+        leaves: [{ text: 'Expanded custom prompt', label: 'My custom toggle', category: 'Пресет' }],
+        sources: [], notes: [], model: 'model',
+    };
+    const report = await buildReport(preview, async text => text.length, async () => 25);
+    const section = groupReport(report).find(item => item.label === 'Пресет');
+    assert.equal(section.groups[0].label, 'My custom toggle');
+    assert.equal(section.tokens, 22);
+});
+
+test('history visibility and actual text participation are separate counts', () => {
+    const messages = [
+        { mes: 'Hidden', is_system: true },
+        { mes: 'Old visible reply' },
+        { mes: 'Latest visible reply' },
+    ];
+    const result = historyStats(messages, { messages: [{ role: 'assistant', content: 'Latest visible reply' }] });
+    assert.deepEqual(result, { total: 3, hidden: 1, visible: 2, hiddenTools: 0, included: 1, unresolved: 1, omittedByMode: 0 });
+    const sections = groupReport({ groups: [], history: result });
+    assert.equal(sections.length, 1);
+    assert.equal(sections[0].label, 'История чата');
+    assert.equal(sections[0].history.hidden, 1);
+});
+
+test('duplicate messages and unsent draft each consume one occurrence', () => {
+    const messages = [{ mes: 'Hello' }, { mes: 'Hello' }];
+    const payload = { messages: [{ content: 'Hello' }, { content: 'Hello' }] };
+    const counts = historyStats(messages, payload, { draftMessage: { mes: 'Hello' } });
+    assert.equal(counts.included, 1);
+    assert.equal(counts.unresolved, 1);
+    assert.equal(historyStats(messages, { messages: [{ content: 'Hello!' }] }).included, 0);
+});
+
+test('tool exceptions and regeneration are explicitly reported', () => {
+    const messages = [
+        { is_system: true, mes: '', extra: { tool_invocations: [{ id: 'tool-1' }] } },
+        { mes: 'Reply to regenerate', is_user: false },
+    ];
+    const counts = historyStats(messages, { messages: [{ role: 'tool', content: 'result', tool_call_id: 'tool-1' }] }, { canUseTools: true, type: 'regenerate' });
+    assert.equal(counts.hiddenTools, 1);
+    assert.equal(counts.included, 1);
+    assert.equal(counts.omittedByMode, 1);
+    assert.equal(counts.hidden, 0);
+    assert.equal(historyStats(messages, {}, { canUseTools: false }).hidden, 1);
+});
+
+test('symbol-based ignored messages stay excluded on the working copy and are never tokenized', async () => {
+    const { context, host } = fixture();
+    const ignored = Symbol('ignore');
+    context.chat.unshift({ mes: 'Never count this hidden text', extra: { [ignored]: true, files: [{ url: 'hidden' }] } });
+    host.isIgnoredMessage = message => Boolean(message.extra?.[ignored]);
+    host.readFile = async () => assert.fail('Ignored file read');
+    context.generate = async function () {
+        assert.equal(this.chat[0].extra[ignored], true);
+        const messages = this.chat.filter(message => !host.isIgnoredMessage(message))
+            .map(message => ({ role: 'user', content: message.mes }));
+        await this.eventSource.emit('GENERATE_AFTER_DATA', { prompt: messages }, true);
+    };
+    const data = await createPreview(host)({ draft: 'Draft' });
+    assert.equal(data.history.hidden, 1);
+    await buildReport(data, async text => {
+        assert.ok(!text.includes('Never count this hidden text'));
+        return text.length;
+    }, async messages => {
+        assert.ok(!JSON.stringify(messages).includes('Never count this hidden text'));
+        return 100;
+    });
 });

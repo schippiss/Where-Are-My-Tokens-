@@ -1,5 +1,8 @@
 // The host's dry-run builder applies its own context budget and activation
 // rules. Its mutable working state is restored before returning the preview.
+import { sourceCategory } from './sources.js';
+import { historyStats } from './history.js';
+
 export function createPreview(host) {
     let running = false;
 
@@ -15,6 +18,13 @@ export function createPreview(host) {
         const chatId = context.getCurrentChatId();
         const originalMessages = [...context.chat];
         const workingMessages = structuredClone(originalMessages);
+        // structuredClone drops symbol properties used by Tavern to exclude
+        // messages from prompts. Preserve those flags on the working copies.
+        originalMessages.forEach((message, index) => {
+            for (const flag of Object.getOwnPropertySymbols(message.extra ?? {})) {
+                workingMessages[index].extra[flag] = message.extra[flag];
+            }
+        });
         const originalsByCopy = new Map(workingMessages.map((copy, index) => [copy, originalMessages[index]]));
         const originalPrompts = { ...context.extensionPrompts };
         const workingPrompts = Object.fromEntries(Object.entries(originalPrompts).map(([id, prompt]) => [id, { ...prompt }]));
@@ -38,8 +48,8 @@ export function createPreview(host) {
         let allowGenerateStart = false;
         let releaseControls;
 
-        const addSource = (text, label, priority = 0) => {
-            if (typeof text === 'string' && text.trim()) result.sources.push({ text: text.trim(), label, priority });
+        const addSource = (text, label, priority = 0, category = sourceCategory(label)) => {
+            if (typeof text === 'string' && text.trim()) result.sources.push({ text: text.trim(), label, priority, category });
         };
         const mutedEvents = new Set([
             events.GENERATION_STARTED, events.GENERATION_AFTER_COMMANDS,
@@ -138,7 +148,8 @@ export function createPreview(host) {
             }
             const canUseTools = context.ToolManager?.isToolCallingSupported?.() ?? false;
             const visibleMessages = context.chat.filter(message =>
-                !message.is_system || (canUseTools && Array.isArray(message.extra?.tool_invocations)));
+                !host.isIgnoredMessage?.(message)
+                && (!message.is_system || (canUseTools && Array.isArray(message.extra?.tool_invocations))));
             for (const message of visibleMessages) {
                 if (message === draftMessage) continue;
                 addSource(message.mes, (message.is_user ? 'Ваши сообщения · ' : 'История · ') + message.name, -1);
@@ -167,11 +178,14 @@ export function createPreview(host) {
             if (context.mainApi === 'openai') {
                 if (!Array.isArray(result.payload.prompt)) throw new Error('Не удалось прочитать сообщения Chat Completion.');
                 result.leaves = host.captureLeaves(manager?.messages);
-                for (const leaf of result.leaves) addSource(leaf.text, leaf.label, -2);
+                for (const leaf of result.leaves) addSource(leaf.text, leaf.label, -2, leaf.category);
                 result.payload = await host.makeChatPayload(result.payload.prompt, type, manager);
                 result.payload = await host.processCustomPayload(result.payload, result.notes);
             }
             result.chatId = chatId;
+            result.history = historyStats(originalMessages, result.payload, {
+                canUseTools, isIgnored: host.isIgnoredMessage, type, draftMessage,
+            });
             result.model = host.getModel();
             result.notes.push('Обработчики расширений, запускаемые только при отправке, пропущены. Их будущие изменения могут изменить состав.');
             if (context.getCurrentChatId() !== chatId) throw new Error('Чат сменился во время подсчёта. Обновите предпросмотр.');

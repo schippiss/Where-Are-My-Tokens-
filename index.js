@@ -2,12 +2,13 @@ import { yaml } from '../../../../lib.js';
 import * as tavern from '../../../../script.js';
 import * as openai from '../../../openai.js';
 import * as utils from '../../../utils.js';
+import * as constants from '../../../constants.js';
 import { getFileAttachment } from '../../../chats.js';
 import { countTokensOpenAIAsync } from '../../../tokenizers.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
 import { createPreview } from './preview.js';
 import { processCustomPayload } from './custom-request.js';
-import { buildReport } from './report.js';
+import { buildReport, groupReport } from './report.js';
 import { captureLeaves } from './sources.js';
 
 const getContext = () => SillyTavern.getContext();
@@ -57,6 +58,7 @@ const preview = createPreview({
     getContext, isGenerating: tavern.isGenerating, getPromptManager: () => openai.promptManager,
     network: window, origin: location.origin, makeDraft, readFile: getFileAttachment,
     captureLeaves: root => captureLeaves(root, getContext().chatCompletionSettings?.prompts ?? []),
+    isIgnoredMessage: message => Boolean(constants.IGNORE_SYMBOL && message.extra?.[constants.IGNORE_SYMBOL]),
     lockChatControls() {
         const elements = [...document.querySelectorAll('#chat, #send_form')];
         const states = elements.map(node => node.inert);
@@ -148,6 +150,7 @@ function init() {
     let busy = false;
     let timer;
     let revision = 0;
+    const expandedSections = new Set();
     const invalidate = () => {
         revision++;
         summary.textContent = 'Where Are My Tokens? · требуется пересчёт';
@@ -181,20 +184,54 @@ function init() {
             summary.textContent = 'Where Are My Tokens? · ≈ ' + report.total.toLocaleString() + (partial ? ' · неполная сборка' : ' токенов');
             status.textContent = String(report.model || context.mainApi) + ' · '
                 + (mode.value === 'normal' ? 'с текущим полем ввода' : mode.options[mode.selectedIndex].textContent);
-            groups.replaceChildren(...report.groups.map(group => {
-                const row = element('details');
-                row.append(element('summary', group.label + ' · ≈ ' + group.tokens.toLocaleString()));
-                for (const segment of group.segments) {
-                    row.append(element('small', segment.location), element('pre', segment.text));
-                }
-                return row;
+            groups.replaceChildren(...groupReport(report).map(section => {
+                const category = element('details');
+                category.className = 'wamt-category';
+                let amount = 'объём пока неизвестен';
+                if (section.groups.length) amount = '≈ ' + section.tokens.toLocaleString() + ' токенов';
+                else if (section.history) amount = 'статистика сообщений';
+                category.append(element('summary', section.label + ' · ' + amount
+                    + (section.groups.length && section.pending.length ? ' + нерассчитанные вставки' : '')));
+                let populated = false;
+                category.addEventListener('toggle', () => {
+                    if (category.open) expandedSections.add(section.label);
+                    else expandedSections.delete(section.label);
+                    if (!category.open || populated) return;
+                    populated = true;
+                    if (section.history) {
+                        const history = section.history;
+                        const lines = [
+                            'Сообщений в чате · ' + history.total,
+                            'Скрыты и исключены из истории запроса · ' + history.hidden,
+                            'Не скрыты · ' + history.visible,
+                            'Найдены в собранном запросе · ' + history.included,
+                        ];
+                        if (history.hiddenTools) lines.push('Скрытые служебные сообщения, разрешённые Tavern для инструментов · ' + history.hiddenTools);
+                        if (history.omittedByMode) lines.push('Исключены выбранным режимом генерации · ' + history.omittedByMode);
+                        if (history.unresolved) lines.push('Участие не подтверждено · ' + history.unresolved + ' (лимит контекста или преобразование текста)');
+                        const list = element('ul');
+                        list.append(...lines.map(line => element('li', line)));
+                        category.append(list, element('small', 'Статистика сохранённых сообщений. Черновик учитывается в разделе «Следующее сообщение». Участие проверяется по тексту и связям инструментов.'));
+                    }
+                    for (const group of section.groups) {
+                        const row = element('details');
+                        row.className = 'wamt-block';
+                        row.append(element('summary', group.label + ' · ≈ ' + group.tokens.toLocaleString()));
+                        let textLoaded = false;
+                        row.addEventListener('toggle', () => {
+                            if (!row.open || textLoaded) return;
+                            textLoaded = true;
+                            for (const segment of group.segments) {
+                                row.append(element('small', segment.location), element('pre', segment.text));
+                            }
+                        });
+                        category.append(row);
+                    }
+                    for (const item of section.pending) category.append(element('p', item));
+                });
+                category.open = expandedSections.has(section.label);
+                return category;
             }));
-            for (const item of report.uncountedMedia) {
-                groups.append(element('p', item.location + ' · ' + item.type + ' · объём не рассчитан'));
-            }
-            for (const item of report.pending) {
-                groups.append(element('p', item + ' · результат появится при отправке, объём пока неизвестен'));
-            }
             const descriptions = [
                 'Оценка токенизатором Tavern. Показаны части, вошедшие в предварительно собранный запрос.',
                 ...report.notes,

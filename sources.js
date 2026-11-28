@@ -12,6 +12,20 @@ const blockLabels = {
     emptyUserMessageReplacement: 'Сообщение при пустом вводе',
 };
 
+export function sourceCategory(label) {
+    if (/^Пресет|^Инструкции после истории|^Системный промпт/.test(label)) return 'Пресет';
+    if (/^Лорбук/.test(label)) return 'Лорбук';
+    if (/^Инжект|^Память|^RAG|^Smart Context|^Author’s Note/.test(label)) return 'Расширения';
+    if (/^История|^Ваши сообщения|^Сообщения пользователя|^Рассуждения из истории/.test(label)) return 'История чата';
+    if (/^Набранное сообщение|^Сообщение при пустом вводе/.test(label)) return 'Следующее сообщение';
+    if (/^Карточка|^Примеры диалогов/.test(label)) return 'Карточка персонажа';
+    if (/^Персона пользователя/.test(label)) return 'Персона пользователя';
+    if (/^Файл|^Медиа/.test(label)) return 'Вложения';
+    if (/^Инструмент|^Вызов инструмента|^Результаты инструментов|^Связи вызовов инструментов|^Схема ответа/.test(label)) return 'Инструменты и формат ответа';
+    if (/^Шаблон|^Имена собеседников|^Упаковка|^Префикс|^Продолжение|^Групповой чат/.test(label)) return 'Оформление запроса';
+    return 'Прочее';
+}
+
 export function captureLeaves(root, prompts = [], parent = '') {
     const leaves = [];
     for (const item of root?.collection ?? []) {
@@ -28,13 +42,15 @@ export function captureLeaves(root, prompts = [], parent = '') {
             system: 'Системные инструкции и вставки', tool: 'Результаты инструментов',
         }[item.role];
         const label = blockLabels[item.identifier] || blockLabels[parent] || promptName || roleName || 'Прочий текст';
+        const category = !blockLabels[item.identifier] && !blockLabels[parent] && promptName
+            ? 'Пресет' : sourceCategory(label);
         let text;
         if (typeof item.content === 'string') text = item.content;
         else if (Array.isArray(item.content)) {
             text = item.content.filter(part => typeof part?.text === 'string').map(part => part.text).join('\n');
         }
         leaves.push({
-            text, label, content: structuredClone(item.content),
+            text, label, category, content: structuredClone(item.content),
             tokens: typeof item.getTokens === 'function' ? item.getTokens() : item.tokens,
         });
     }
